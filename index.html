@@ -597,7 +597,7 @@ details.card.guide[open] summary{margin-bottom:6px}
  * Recomp Logbook – Google Sheet connector
  * Paste this whole file into Extensions > Apps Script of your Google Sheet,
  * then Deploy > New deployment > Web app (Execute as: Me, Who has access: Anyone).
- * Keep the Web app URL private: anyone with it can read your log.
+ * Run setup() in the editor first; use the generated private access key in the app.
  */
 var TABS = {
   Daily: ['Date', 'Plan day', 'Session', 'Done', 'Sets', 'Volume kg', 'kcal', 'Protein g', 'Carbs g', 'Fat g', 'Sleep h', 'Weight kg', 'Waist cm', 'Chest cm', 'Bicep cm', 'Note'],
@@ -606,32 +606,55 @@ var TABS = {
   _store: ['Key', 'JSON', 'Updated']
 };
 
-function doGet(e) {
-  var action = (e && e.parameter && e.parameter.action) || 'ping';
-  if (action === 'all') return json_(readAll_());
-  return json_({ ok: true, app: 'Recomp Logbook' });
+function doGet() {
+  return json_({ok:false, error:'Authenticated POST required'});
 }
 
 function doPost(e) {
-  var lock = LockService.getScriptLock();
-  lock.waitLock(25000);
+  var lock;
   try {
     var p = JSON.parse(e.postData.contents);
-    var ss = SpreadsheetApp.getActiveSpreadsheet();
+    var props = PropertiesService.getScriptProperties();
+    var token = props.getProperty('RECOMP_TOKEN');
+    if (!token || typeof p.token !== 'string' || p.token !== token) {
+      return json_({ok:false, error:'Unauthorized'});
+    }
+    var id = props.getProperty('RECOMP_SHEET_ID');
+    if (!id) return json_({ok:false, error:'Run setup first'});
+    if (p.action === 'ping') return json_({ok:true, app:'Recomp Logbook', version:4});
+    if (p.action !== 'all' && p.action !== 'save') return json_({ok:false, error:'Invalid action'});
+    lock = LockService.getScriptLock();
+    lock.waitLock(25000);
+    var ss = SpreadsheetApp.openById(id);
     ensureTabs_(ss);
-    if (p.settings) putStore_(ss, 'settings', p.settings);
+    if (p.action === 'all') return json_(readAll_(ss));
     var list = p.days || [];
+    if (!Array.isArray(list) || list.length > 15 || list.some(function(d) {
+      return !d || !/^\d{4}-\d{2}-\d{2}$/.test(d.date) || !d.raw;
+    })) return json_({ok:false,error:'Invalid days'});
+    if (p.settings) putStore_(ss, 'settings', p.settings);
     for (var i = 0; i < list.length; i++) writeDay_(ss, list[i]);
-    return json_({ ok: true, saved: list.length });
+    SpreadsheetApp.flush();
+    return json_({ok:true, saved:list.length});
   } catch (err) {
-    return json_({ ok: false, error: String(err) });
+    return json_({ok:false,error:'Request failed'});
   } finally {
-    lock.releaseLock();
+    if (lock && lock.hasLock()) lock.releaseLock();
   }
 }
 
-/** Run once from the editor if you want the tabs created before the first sync. */
-function setup() { ensureTabs_(SpreadsheetApp.getActiveSpreadsheet()); }
+/** Run in the Sheet's Apps Script editor. Copy the private key from Execution log. */
+function setup() {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  if (!ss) throw new Error('Run setup from the Sheet-bound Apps Script editor.');
+  var props = PropertiesService.getScriptProperties();
+  props.setProperty('RECOMP_SHEET_ID', ss.getId());
+  if (!props.getProperty('RECOMP_TOKEN')) {
+    props.setProperty('RECOMP_TOKEN', (Utilities.getUuid()+Utilities.getUuid()).replace(/-/g,''));
+  }
+  ensureTabs_(ss);
+  console.log('Private access key: ' + props.getProperty('RECOMP_TOKEN'));
+}
 
 function writeDay_(ss, p) {
   putStore_(ss, 'd' + p.date, p.raw || {});
@@ -653,7 +676,7 @@ function replaceRows_(ss, name, date, rows, sortSpec) {
   if (rows.length) {
     var width = TABS[name].length;
     var data = rows.map(function (r) {
-      var row = [toDate_(r[0], tz)].concat(r.slice(1));
+      var row = [toDate_(r[0], tz)].concat(r.slice(1).map(function(v) { return typeof v === 'string' && /^[=+@-]/.test(v) ? "'" + v : v; }));
       while (row.length < width) row.push('');
       return row.slice(0, width);
     });
@@ -680,8 +703,7 @@ function putStore_(ss, k, obj) {
   sh.appendRow([k, text, new Date()]);
 }
 
-function readAll_() {
-  var ss = SpreadsheetApp.getActiveSpreadsheet();
+function readAll_(ss) {
   ensureTabs_(ss);
   var sh = ss.getSheetByName('_store');
   var out = { ok: true, settings: null, days: {} };
@@ -942,6 +964,8 @@ const sesName = c => c ? (SESSIONS[c]?.name || c) : "Rest";
 /* ================= Storage (on the phone) ================= */
 const LS = "recomp-logbook-v2";
 let settings = structuredClone(DEF), days = {}, dirty = new Set(), settingsDirty = false, ver = 0;
+let sheetToken = "", storageFailed = false;
+const sheetReady = () => !!(settings.sheetUrl && sheetToken);
 const stamp = {};
 const state = {tab:"today", sel:today(), settingsOpen:false, hist:"sum", calMonth:null, range:"week", anchor:null, sheet:null};
 function load(){
@@ -953,9 +977,9 @@ function load(){
       settings = {...structuredClone(DEF), ...(o.settings || {})};
       settings.base = {...DEF.base, ...((o.settings || {}).base || {})};
       for (const k of ["pauses","runs","log","patterns"]) if (!Array.isArray(settings[k])) settings[k] = [];
-      days = o.days || {}; dirty = new Set(o.dirty || []); settingsDirty = !!o.sd;
+      days = o.days || {}; dirty = new Set(o.dirty || []); settingsDirty = !!o.sd; sheetToken = typeof o.sheetToken === "string" ? o.sheetToken : "";
     }
-  }catch(e){}
+  }catch(e){ storageFailed = true; }
   if (stored && (stored.planVer || 0) < 6){   // plan v5.1: restart 30 Nov after illness, lean gain, swap days
     const t = iso(new Date());
     if (!settings.start || settings.start < DEF.start){
@@ -995,12 +1019,18 @@ function resetStart(nd){
   for (const [d, day] of Object.entries(days)) if (d >= nd && d >= iso(new Date()) && !trained(d)){ if (day.swap){ delete day.swap; delete day.swapWarn; } if (day.extra){ delete day.extra; } delete day.skip; }
   try{ tlCache = null; }catch(e){}
 }
-let persistT = null;
 function persistNow(){
-  try{ localStorage.setItem(LS, JSON.stringify({settings, days, dirty:[...dirty], sd:settingsDirty})); }
-  catch(e){ toast("Phone storage is full. Free some space so new entries are kept."); }
+  try{
+    localStorage.setItem(LS, JSON.stringify({settings, days, dirty:[...dirty], sd:settingsDirty, sheetToken}));
+    storageFailed = false;
+    return true;
+  } catch(e){
+    storageFailed = true;
+    toast("Phone save failed. Keep the app open and save a backup file.");
+    return false;
+  }
 }
-function persist(){ clearTimeout(persistT); persistT = setTimeout(persistNow, 250); }
+function persist(){ persistNow(); }
 function touch(date){ ver++; lockSes(date); stamp[date] = ver; dirty.add(date); persist(); scheduleSync(); }
 // Once you log a session on a day, that day keeps its label. If an earlier day is logged later, this day
 // doesn't get renamed; the session it would have pushed out goes to the next rest day instead.
@@ -1419,31 +1449,64 @@ function dayPayload(d){
     day.sleep ?? "", day.body?.weight ?? "", day.body?.waist ?? "", day.body?.chest ?? "", day.body?.bicep ?? "", notes.join(" · ")];
   return {date:d, raw:day, daily, sets, food};
 }
+// All requests use POST so the private key is never put in a URL.
+function cloudSettings(){
+  const {sheetUrl, lastSync, ...rest} = settings;
+  return rest;
+}
+async function sheetRequest(action, payload = {}, url = settings.sheetUrl, token = sheetToken){
+  const controller = new AbortController(), timeout = setTimeout(() => controller.abort(), 45000);
+  try {
+    const res = await fetch(url, {method:"POST", headers:{"Content-Type":"text/plain;charset=utf-8"},
+      body:JSON.stringify({v:4, action, token, ...payload}), cache:"no-store", signal:controller.signal});
+    if (!res.ok) throw new Error("Network error");
+    const j = await res.json();
+    if (!j.ok) throw new Error(j.error || "Sheet error");
+    return j;
+  } finally { clearTimeout(timeout); }
+}
 async function syncNow(){
-  if (!settings.sheetUrl || syncing || IN_CLAUDE) return;
+  if (!sheetReady() || syncing || IN_CLAUDE) return;
   if (!dirty.size && !settingsDirty){ syncState = "ok"; return; }
-  if (!navigator.onLine){ syncState = "wait"; return; }
-  syncing = true; syncState = "busy";
+  if (!navigator.onLine){ syncState = "wait"; renderTop(); return; }
+  syncing = true; syncState = "busy"; renderTop();
   try{
-    const dates = [...dirty].sort();
+    const dates = [...dirty].sort(), url = settings.sheetUrl, token = sheetToken;
     for (let i = 0; i < Math.max(1, dates.length); i += 15){
-      const chunk = dates.slice(i, i + 15), sentVer = ver;
-      const body = {v:3, settings: settingsDirty ? {...settings} : null, days: chunk.map(dayPayload)};
-      const res = await fetch(settings.sheetUrl, {method:"POST", headers:{"Content-Type":"text/plain;charset=utf-8"}, body:JSON.stringify(body)});
-      const j = await res.json();
-      if (!j.ok) throw new Error(j.error || "sheet error");
-      chunk.forEach(d => { if (!(stamp[d] > sentVer)) dirty.delete(d); }); settingsDirty = false;
+      const chunk = dates.slice(i, i + 15), sentVer = ver, sentSettings = settingsDirty;
+      await sheetRequest("save", {settings:sentSettings ? cloudSettings() : null, days:chunk.map(dayPayload)}, url, token);
+      if (settings.sheetUrl !== url || sheetToken !== token) return;
+      chunk.forEach(d => { if (!(stamp[d] > sentVer)) dirty.delete(d); });
+      if (sentSettings && ver === sentVer) settingsDirty = false;
       if (!dates.length) break;
     }
     settings.lastSync = Date.now(); persistNow(); syncState = "ok";
   }catch(e){ syncState = "wait"; }
-  syncing = false;
-  renderTop();
-  if (dirty.size && syncState === "ok") scheduleSync();
+  finally {
+    syncing = false;
+    renderTop();
+    if ((dirty.size || settingsDirty) && syncState === "ok") scheduleSync();
+  }
 }
 window.addEventListener("online", syncNow);
 setInterval(syncNow, 60000);
-async function sheetGet(action){ const res = await fetch(settings.sheetUrl + (settings.sheetUrl.includes("?") ? "&" : "?") + "action=" + action); return res.json(); }
+// Remote dates are added, but local dates are never silently overwritten during pairing.
+function mergeCloud(j, preferLocal = true){
+  let added = 0;
+  const hadLocalLog = Object.keys(days).length > 0;
+  for (const [d, v] of Object.entries(j.days || {})){
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(d) || !v || typeof v !== "object") continue;
+    if (!Object.hasOwn(days,d) || (!preferLocal && !dirty.has(d))){ days[d] = v; added++; }
+  }
+  if (j.settings && typeof j.settings === "object" && !settingsDirty && (!preferLocal || !Object.keys(days).length || !hadLocalLog)){
+    const keep = settings.sheetUrl;
+    settings = {...structuredClone(DEF), ...j.settings, sheetUrl:keep};
+    settings.base = {...DEF.base, ...(j.settings.base || {})};
+  }
+  tlCache = null;
+  ver++;
+  return added;
+}
 
 /* ================= Rendering ================= */
 function renderTop(){
@@ -1457,8 +1520,9 @@ function renderTop(){
   $("#topTitle").textContent = title;
   let sc = "off", st = "Saved on this phone";
   if (IN_CLAUDE) st = "Preview";
-  else if (settings.sheetUrl && syncState === "busy"){ sc = "wait"; st = "Syncing…"; }
-  else if (settings.sheetUrl){ if (dirty.size || settingsDirty){ sc = "wait"; st = navigator.onLine ? "Syncing soon" : "Will sync with signal"; } else { sc = "ok"; st = "Synced"; } }
+  else if (storageFailed) { sc = "wait"; st = "Phone save failed"; }
+  else if (sheetReady() && syncState === "busy"){ sc = "wait"; st = "Syncing…"; }
+  else if (sheetReady()){ if (dirty.size || settingsDirty || !settings.lastSync){ sc = "wait"; st = !navigator.onLine ? "Will sync with signal" : syncState === "wait" ? "Sync failed — retrying" : "Syncing soon"; } else { sc = "ok"; st = "Synced"; } }
   el.innerHTML = `${esc(plan)} · <span class="sync ${sc}"><i></i>${esc(st)}</span>`;
 }
 function render(){
@@ -1743,7 +1807,7 @@ function vToday(){
     <div class="check-row"><input type="checkbox" id="f-posture" data-chg="posture" ${d?.posture ? "checked" : ""}><label for="f-posture">10-min posture routine</label><button class="link" data-act="posture" style="margin-left:auto">What to do</button></div>
   </section>`;
   o += weekStrip(s);
-  if (!settings.sheetUrl && !IN_CLAUDE) o += `<div class="banner calm"><b style="font-weight:500">Back up your log</b><span class="muted">It's saved on this phone. Connect a Google Sheet or save a backup file so it's safe.</span><button class="link" data-act="gohist" data-k="plan" style="align-self:flex-start">Set it up</button></div>`;
+  if (!sheetReady() && !IN_CLAUDE) o += `<div class="banner calm"><b style="font-weight:500">Back up your log</b><span class="muted">It's saved on this phone. Connect a Google Sheet or save a backup file so it's safe.</span><button class="link" data-act="gohist" data-k="plan" style="align-self:flex-start">Set it up</button></div>`;
   return `<div class="stack">${o}</div>`;
 }
 function macroMini(l, v, tgt, t){ const pct = Math.min(100, tgt ? v / tgt * 100 : 0); return `<div class="mm"><div class="bar-top"><span class="muted">${l}</span><span><b class="n">${t.n > t.nm ? Math.round(v) : "–"}</b> <span class="muted">/ ${tgt} g</span></span></div><div class="track"><div class="fill" style="width:${pct}%"></div></div></div>`; }
@@ -2419,7 +2483,7 @@ function vPlanData(){
     <p class="note">To move or swap one day, use the buttons on the session card on Today. Pause is for a holiday or illness: nothing counts as missed. Restart begins week 1 again; your logs and weights are kept.</p></section>`;
   o += `<section class="card"><div class="card-h"><h2>Your data</h2></div>
     <div class="kvs"><div class="kv"><span>On this phone</span><b>${Object.keys(days).length} days saved</b></div>
-    <div class="kv"><span>Google Sheet</span><b>${IN_CLAUDE ? "works in the phone app" : settings.sheetUrl ? (dirty.size ? `${dirty.size} day${dirty.size > 1 ? "s" : ""} waiting` : `synced${last ? " " + esc(fmt(iso(last))) : ""}`) : "not connected"}</b></div>
+    <div class="kv"><span>Google Sheet</span><b>${IN_CLAUDE ? "works in the phone app" : sheetReady() ? (dirty.size ? `${dirty.size} day${dirty.size > 1 ? "s" : ""} waiting` : `synced${last ? " " + esc(fmt(iso(last))) : ""}`) : "not connected"}</b></div>
     <div class="kv"><span>Backup file</span><b>${lb ? "last " + esc(fmt(iso(lb))) : "never"}</b></div></div>
     <div class="btn-row">${!IN_CLAUDE ? `<button class="btn" data-act="backup">Save backup file</button><label class="btn" for="restore-file" style="cursor:pointer">Restore file</label>` : ""}<button class="btn" data-act="settings">Sheet settings</button></div>
     <input type="file" id="restore-file" accept=".json,application/json" hidden></section>`;
@@ -2517,9 +2581,9 @@ function vInfo(){
     <li><b>Save backup</b> once a week (a reminder appears on Today) and choose <b>Save to Files → iCloud Drive</b>. That file is your database copy.</li>
     <li><b>Download an Excel copy</b> (History → Summary) gives a spreadsheet with Daily, Weekly, Exercises, Sets and Food tabs that opens in Excel or Numbers on the iPhone.</li></ul>`)}
   ${sec("Connect your Google Sheet (your database)", `<p>Your log is saved on the phone first, so it works in the gym with no signal. The Google Sheet keeps a copy in your own Google account and you can open it in Excel.</p>
-    <ol><li>Go to <b>sheets.new</b> and name the Sheet <b>Recomp Logbook</b>.</li><li><b>Extensions → Apps Script</b>, paste the connector code (Settings → Copy connector code).</li>
-    <li><b>Deploy → New deployment → Web app</b>, Execute as <b>Me</b>, access <b>Anyone</b>, then allow access.</li><li>Copy the Web app URL, paste it in Settings and tap <b>Connect</b>.</li></ol>
-    <p>The Sheet gets three tabs: Daily, Sets and Food. Sync happens a few seconds after each change, or as soon as you have signal. Keep the link private.</p>`)}
+    <ol><li>Go to <b>sheets.new</b> and name the Sheet <b>Recomp Logbook</b>.</li><li><b>Extensions → Apps Script</b>, paste the connector code (Settings → Copy connector code). Run <b>setup</b> once and copy the private access key from the execution log.</li>
+    <li><b>Deploy → New deployment → Web app</b>, Execute as <b>Me</b>, access <b>Anyone</b>, then allow access.</li><li>Copy the Web app URL and the private access key into Settings and tap <b>Connect</b>.</li></ol>
+    <p>The Sheet gets three tabs: Daily, Sets and Food. Sync happens a few seconds after each change, or as soon as you have signal. Keep the private access key secret.</p>`)}
   ${sec("Backups and a new phone", `<ul><li><b>Save backup file</b> (History → Plan &amp; data) puts a full copy in Files or iCloud. Do it every week or two.</li>
     <li>New phone: install the app, then <b>Restore file</b>, or connect the same Sheet and tap <b>Restore from Sheet</b>.</li>
     <li>Deleting the app from your home screen deletes the phone copy, so keep a backup.</li></ul>`)}
@@ -2917,7 +2981,7 @@ function recompCard(){
 /* ----- Settings ----- */
 function vSettings(){
   const f = (id, label, val) => `<div class="field"><label for="s-${id}">${label}</label><input id="s-${id}" inputmode="decimal" data-set="${id}" value="${esc(val)}"></div>`;
-  const conn = settings.sheetUrl, last = settings.lastSync ? new Date(settings.lastSync) : null;
+  const conn = sheetReady(), last = settings.lastSync ? new Date(settings.lastSync) : null;
   return `<div class="stack">
   <div class="row" style="justify-content:space-between"><h2 style="font-size:24px">Settings</h2><button class="pill on" data-act="settings">Done</button></div>
   <section class="card"><div class="card-h"><h2>Google Sheet backup</h2><span class="sync ${conn ? "ok" : "off"}"><i></i>${conn ? "Connected" : "Not connected"}</span></div>
@@ -2927,14 +2991,15 @@ function vSettings(){
     : `<p class="note">One-time setup, about 5 minutes. A computer is easiest for steps 2 to 4.</p>
     <ol class="steps">
       <li><span>Go to <b>sheets.new</b> to make a new Google Sheet. Name it <b>Recomp Logbook</b>.</span></li>
-      <li><span>In the Sheet, open <b>Extensions → Apps Script</b>. Delete what's there and paste the connector code.<br><button class="btn" data-act="copygs" style="margin-top:8px">Copy connector code</button></span></li>
+      <li><span>In the Sheet, open <b>Extensions → Apps Script</b>. Delete what's there and paste the connector code. Run <b>setup</b> once and copy the private access key from the execution log.<br><button class="btn" data-act="copygs" style="margin-top:8px">Copy connector code</button></span></li>
       <li><span>Press <b>Deploy → New deployment</b>. Pick type <b>Web app</b>. Set <b>Execute as: Me</b> and <b>Who has access: Anyone</b>. Press Deploy.</span></li>
       <li><span>Google asks for permission. Choose your account, then <b>Advanced → Go to Recomp (unsafe)</b> → Allow. It says "unsafe" only because you wrote the script yourself.</span></li>
-      <li><span>Copy the <b>Web app URL</b> it shows, paste it below and press Connect.</span></li>
+      <li><span>Copy the <b>Web app URL</b> it shows, paste it and the private access key below, then press Connect.</span></li>
     </ol>
-    <div class="field"><label for="s-url">Web app URL</label><input id="s-url" placeholder="https://script.google.com/macros/s/…/exec" autocapitalize="off" autocorrect="off" spellcheck="false"></div>
+    <div class="field"><label for="s-url">Web app URL</label><input id="s-url" placeholder="https://script.google.com/macros/s/…/exec" value="${esc(settings.sheetUrl || "")}" autocapitalize="off" autocorrect="off" spellcheck="false"></div>
+    <div class="field"><label for="s-key">Private access key</label><input id="s-key" type="password" autocomplete="off" autocapitalize="off" spellcheck="false"></div>
     <button class="btn gold block" data-act="connect">Connect</button>
-    <p class="note">Keep this link private. Anyone who has it can read your log.</p>`}
+    <p class="note">Keep the private access key secret. It is saved only on this device, not in your backup file or GitHub.</p>`}
   </section>
   ${patternCard()}
   <section class="card"><h2>Plan</h2>
@@ -3150,7 +3215,7 @@ async function saveFile(blob, name){
   return true;
 }
 function backupNudge(s){
-  if (s !== today() || settings.sheetUrl || IN_CLAUDE || state.backupHidden === s) return "";
+  if (s !== today() || sheetReady() || IN_CLAUDE || state.backupHidden === s) return "";
   const n = Object.keys(days).length, lb = settings.lastBackup || 0;
   if (n < 3 || Date.now() - lb < 7 * 864e5 || ![0, 1, 2].includes(parse(s).getDay())) return "";
   return `<section class="card"><div class="card-h"><h2>Weekly backup</h2><span class="tag warn">${lb ? "Due" : "Never saved"}</span></div>
@@ -3249,7 +3314,7 @@ document.addEventListener("click", async e => {
     case "resetpattern": settings.patterns = []; addLog("Back to the plan's weekly pattern"); touchSettings(); render(); toast("Back to the plan's weekly pattern"); break;
     case "gohist": state.hist = a.dataset.k; setTab("hist"); break;
     case "backup": {
-      const blob = new Blob([JSON.stringify({app:"recomp-logbook", v:3, saved:new Date().toISOString(), settings:{...settings, sheetUrl:""}, days}, null, 1)], {type:"application/json"});
+      const blob = new Blob([JSON.stringify({app:"recomp-logbook", v:3, saved:new Date().toISOString(), settings:{...cloudSettings(), sheetUrl:""}, days}, null, 1)], {type:"application/json"});
       saveFile(blob, `recomp-backup-${today()}.json`).then(ok => { if (!ok) return; settings.lastBackup = Date.now(); persistNow(); render(); toast("Backup saved. Pick iCloud Drive in Save to Files."); });
       break;
     }
@@ -3481,28 +3546,46 @@ document.addEventListener("click", async e => {
     /* --- sheet backup --- */
     case "copygs": { try{ await navigator.clipboard.writeText($("#gsCode").textContent); toast("Copied. Paste it into Apps Script."); }catch(err){ toast("Copy didn't work here. Use the google-sheet-script file instead."); } break; }
     case "connect": {
-      const url = $("#s-url").value.trim();
-      if (!/^https:\/\/script\.google(usercontent)?\.com\/.+/.test(url)){ toast("That isn't the Web app URL. It starts with https://script.google.com"); break; }
+      const url = $("#s-url").value.trim(), token = $("#s-key").value.trim();
+      if (!/^https:\/\/script\.google\.com\/macros\/s\/[A-Za-z0-9_-]+\/exec$/.test(url)){ toast("Use the deployed Web app URL ending in /exec."); break; }
+      if (!/^[a-f0-9]{64}$/i.test(token)){ toast("Enter the 64-character private key from setup."); break; }
       if (IN_CLAUDE){ toast("Connect from the app on your iPhone home screen."); break; }
       a.disabled = true; a.textContent = "Checking…";
-      const prev = settings.sheetUrl; settings.sheetUrl = url; let ok = false;
-      try{ const j = await sheetGet("ping"); ok = !!(j && j.ok); }catch(err){ ok = false; }
-      if (!ok){ settings.sheetUrl = prev; a.disabled = false; a.textContent = "Connect"; toast("Couldn't reach the Sheet. Check the URL and that access is set to Anyone."); break; }
-      Object.keys(days).forEach(d => dirty.add(d)); settingsDirty = true; persistNow();
-      toast("Connected. Copying your log to the Sheet…"); render(); syncNow(); break;
-    }
-    case "syncnow": Object.keys(days).forEach(d => dirty.add(d)); settingsDirty = true; persistNow(); syncNow().then(() => { render(); toast(syncState === "ok" ? "Everything is in your Sheet." : "No connection right now. It will retry."); }); break;
-    case "restore": {
-      if (a.dataset.sure !== "1"){ a.dataset.sure = "1"; a.textContent = "Tap again to restore"; setTimeout(() => { if (a.isConnected){ a.dataset.sure = ""; a.textContent = "Restore from Sheet"; } }, 4000); break; }
-      try{
-        const j = await sheetGet("all"); if (!j.ok) throw 0;
-        let n = 0; for (const [d, v] of Object.entries(j.days || {})){ if (!dirty.has(d)){ days[d] = v; n++; } }
-        if (j.settings){ const keep = settings.sheetUrl; settings = {...structuredClone(DEF), ...j.settings, sheetUrl: keep}; settings.base = {...DEF.base, ...(j.settings.base || {})}; }
-        ver++; persistNow(); render(); toast(`Restored ${n} days from your Sheet.`);
-      }catch(err){ toast("Couldn't read the Sheet. Check your connection."); }
+      try {
+        const ping = await sheetRequest("ping", {}, url, token);
+        if (ping.version !== 4) throw new Error("Connector needs updating");
+        const j = await sheetRequest("all", {}, url, token);
+        const clashes = Object.keys(j.days || {}).filter(d => Object.hasOwn(days,d) && JSON.stringify(days[d]) !== JSON.stringify(j.days[d]));
+        if (clashes.length && !confirm("Some dates already exist on both the phone and Sheet. Keep the phone entries for those dates? Cancel to leave both unchanged.")){ a.disabled = false; a.textContent = "Connect"; break; }
+        settings.sheetUrl = url; sheetToken = token; settings.lastSync = null;
+        const localDates = Object.keys(days);
+        mergeCloud(j);
+        // Only upload local entries, not the data just recovered from the Sheet.
+        localDates.forEach(d => dirty.add(d)); settingsDirty = true;
+        persistNow(); render(); toast("Connected. Backing up your log…"); syncNow();
+      } catch(err){ a.disabled = false; a.textContent = "Connect"; toast("Could not connect. Check the URL, key and deployment."); }
       break;
     }
-    case "disconnect": settings.sheetUrl = ""; touchSettings(); render(); break;
+    case "syncnow": {
+      if (syncing) { toast("Sync already running."); break; }
+      Object.keys(days).forEach(d => dirty.add(d)); settingsDirty = true; ver++; persistNow();
+      syncNow().then(() => { render(); toast(syncState === "ok" && !dirty.size && !settingsDirty ? "Everything is in your Sheet." : "Backup pending. It will retry."); }); break;
+    }
+    case "restore": {
+      if (syncing || dirty.size || settingsDirty){ toast("Sync pending changes before restoring."); break; }
+      if (a.dataset.sure !== "1"){ a.dataset.sure = "1"; a.textContent = "Tap again to restore"; setTimeout(() => { if (a.isConnected){ a.dataset.sure = ""; a.textContent = "Restore from Sheet"; } }, 4000); break; }
+      try{
+        const before = ver, j = await sheetRequest("all");
+        if (ver !== before || syncing || dirty.size || settingsDirty) throw new Error("Local changes");
+        const n = mergeCloud(j,false);
+        persistNow(); render(); toast(`Restored ${n} days from your Sheet.`);
+      }catch(err){ toast("Could not restore. Check your connection and sync status."); }
+      break;
+    }
+    case "disconnect": {
+      if (syncing){ toast("Wait for the current sync to finish."); break; }
+      settings.sheetUrl = ""; sheetToken = ""; settings.lastSync = null; touchSettings(); render(); break;
+    }
     case "export": exportXlsx(); break;
     case "t-add": tEnd = Math.max(tEnd, Date.now()) + 15000; $("#timer").classList.remove("go"); tick(); break;
     case "t-stop": if (tQ.length){ tEnd = Date.now(); tick(); } else stopTimer(); break;
@@ -3539,7 +3622,7 @@ document.addEventListener("change", async e => {
     if (o.app !== "recomp-logbook" || !o.days) throw 0;
     const keep = settings.sheetUrl;
     days = {...days, ...o.days}; settings = {...structuredClone(DEF), ...o.settings, sheetUrl: keep}; settings.base = {...DEF.base, ...(o.settings.base || {})};
-    Object.keys(o.days).forEach(d => dirty.add(d)); settingsDirty = true; ver++; persistNow(); render(); toast(`Restored ${Object.keys(o.days).length} days from the file`);
+    ver++; Object.keys(o.days).forEach(d => { dirty.add(d); stamp[d] = ver; }); settingsDirty = true; persistNow(); scheduleSync(); render(); toast(`Restored ${Object.keys(o.days).length} days from the file`);
   }catch(err){ toast("That file isn't a Recomp backup."); }
   e.target.value = "";
 });
